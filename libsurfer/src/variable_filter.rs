@@ -1,7 +1,8 @@
 //! Filtering of the variable list.
 use derive_more::Display;
 use egui::collapsing_header::CollapsingState;
-use egui::{Button, Layout, RichText, TextEdit, Ui};
+use egui::containers::menu::{MenuButton, MenuConfig};
+use egui::{Button, Layout, PopupCloseBehavior, RichText, TextEdit, Ui};
 use egui_remixicon::icons;
 use emath::{Align, Vec2};
 use enum_iterator::Sequence;
@@ -13,16 +14,18 @@ use std::cell::RefCell;
 
 use crate::data_container::DataContainer::Transactions;
 use crate::transaction_container::{StreamScopeRef, TransactionStreamRef};
-use crate::variable_direction::VariableDirectionExt;
-use crate::wave_container::{VariableRefExt, WaveContainer};
-use crate::wave_data::ScopeType;
+use crate::wave_container::{ScopeRef, ScopeRefExt, VariableMeta, VariableRefExt, WaveContainer};
+use crate::wave_data::{ScopeType, WaveData};
 use crate::{SystemState, message::Message, wave_container::VariableRef};
-use surfer_translation_types::VariableDirection;
+use surfer_translation_types::{VariableDirection, VariableType};
 
 use std::cmp::Ordering;
 
 #[derive(Clone, Debug, Display, PartialEq, Serialize, Deserialize, Sequence)]
 pub enum VariableNameFilterType {
+    #[display("Wildcard (* and ?)")]
+    Wildcard,
+
     #[display("Fuzzy")]
     Fuzzy,
 
@@ -46,6 +49,10 @@ pub struct VariableFilter {
     pub(crate) include_outputs: bool,
     pub(crate) include_inouts: bool,
     pub(crate) include_others: bool,
+    #[serde(default)]
+    pub(crate) signal_kinds: Vec<SignalKind>,
+    #[serde(default)]
+    pub(crate) search_subscopes: bool,
 
     pub(crate) group_by_direction: bool,
     #[serde(skip)]
@@ -70,6 +77,58 @@ pub enum VariableIOFilterType {
     Other,
 }
 
+#[derive(Clone, Copy, Debug, Display, PartialEq, Eq, Serialize, Deserialize, Sequence)]
+pub(crate) enum SignalKind {
+    Input,
+    Output,
+    #[display("Inout")]
+    InOut,
+    #[display("Wire / Signal")]
+    Wire,
+    Register,
+    Parameter,
+    Constant,
+    Event,
+    Buffer,
+    Linkage,
+    Other,
+}
+
+impl SignalKind {
+    fn of(meta: Option<&VariableMeta>) -> Self {
+        let Some(meta) = meta else {
+            return Self::Other;
+        };
+        if meta.is_parameter() {
+            return Self::Parameter;
+        }
+        if meta.is_event() {
+            return Self::Event;
+        }
+        match meta.direction {
+            Some(VariableDirection::Input) => return Self::Input,
+            Some(VariableDirection::Output) => return Self::Output,
+            Some(VariableDirection::InOut) => return Self::InOut,
+            Some(VariableDirection::Buffer) => return Self::Buffer,
+            Some(VariableDirection::Linkage) => return Self::Linkage,
+            _ => {}
+        }
+        match meta.variable_type {
+            Some(VariableType::VCDReg | VariableType::VCDTriReg) => Self::Register,
+            Some(VariableType::VCDSupply0 | VariableType::VCDSupply1) => Self::Constant,
+            Some(
+                VariableType::VCDWire | VariableType::VCDTri | VariableType::VCDTriAnd
+                | VariableType::VCDTriOr | VariableType::VCDTri0 | VariableType::VCDTri1
+                | VariableType::VCDWAnd | VariableType::VCDWOr | VariableType::Logic
+                | VariableType::Bit | VariableType::BitVector | VariableType::Boolean
+                | VariableType::StdLogic | VariableType::StdLogicVector
+                | VariableType::StdULogic | VariableType::StdULogicVector,
+            ) => Self::Wire,
+            _ => Self::Other,
+        }
+    }
+}
+
 impl Default for VariableFilter {
     fn default() -> Self {
         Self::new()
@@ -80,7 +139,7 @@ impl VariableFilter {
     #[must_use]
     pub fn new() -> VariableFilter {
         VariableFilter {
-            name_filter_type: VariableNameFilterType::Contain,
+            name_filter_type: VariableNameFilterType::Wildcard,
             name_filter_str: String::new(),
             name_filter_case_insensitive: true,
 
@@ -88,6 +147,8 @@ impl VariableFilter {
             include_outputs: true,
             include_inouts: true,
             include_others: true,
+            signal_kinds: vec![],
+            search_subscopes: false,
 
             group_by_direction: false,
             cache: RefCell::new(Default::default()),
@@ -123,6 +184,19 @@ impl VariableFilter {
                 VariableNameFilterType::Regex => filter_str.clone(),
                 VariableNameFilterType::Start => format!("^{}", escape(&filter_str)),
                 VariableNameFilterType::Contain => escape(&filter_str),
+                VariableNameFilterType::Wildcard => {
+                    if filter_str.contains(['*', '?']) {
+                        let pattern = escape(&filter_str).replace(r"\*", ".*").replace(r"\?", ".");
+                        let hierarchy_prefix = if filter_str.contains('.') {
+                            r"(?:.*\.)?"
+                        } else {
+                            ""
+                        };
+                        format!("^{hierarchy_prefix}{pattern}$")
+                    } else {
+                        escape(&filter_str)
+                    }
+                }
                 VariableNameFilterType::Fuzzy => unreachable!(),
             };
             let rebuild = (cache.regex_pattern.as_ref() != Some(&pat))
@@ -166,7 +240,8 @@ impl VariableFilter {
             }
             VariableNameFilterType::Regex
             | VariableNameFilterType::Start
-            | VariableNameFilterType::Contain => {
+            | VariableNameFilterType::Contain
+            | VariableNameFilterType::Wildcard => {
                 if let Some(regex) = owned_regex {
                     Box::new(move |var_name| regex.is_match(var_name))
                 } else {
@@ -177,12 +252,36 @@ impl VariableFilter {
     }
 
     fn kind_filter(&self, vr: &VariableRef, wave_container_opt: Option<&WaveContainer>) -> bool {
+        if !self.signal_kinds.is_empty() {
+            let meta = wave_container_opt.and_then(|container| container.variable_meta(vr).ok());
+            return self.signal_kinds.contains(&SignalKind::of(meta.as_ref()));
+        }
+        if self.has_all_signal_kinds() {
+            return true;
+        }
         match get_variable_direction(vr, wave_container_opt) {
             VariableDirection::Input => self.include_inputs,
             VariableDirection::Output => self.include_outputs,
             VariableDirection::InOut => self.include_inouts,
             _ => self.include_others,
         }
+    }
+
+    fn has_all_signal_kinds(&self) -> bool {
+        self.signal_kinds.is_empty()
+            && self.include_inputs
+            && self.include_outputs
+            && self.include_inouts
+            && self.include_others
+    }
+
+    pub(crate) fn includes_parameters_in_results(&self) -> bool {
+        self.signal_kinds.contains(&SignalKind::Parameter)
+            || !self.name_filter_str.is_empty()
+    }
+
+    pub(crate) fn is_filtering_signals(&self) -> bool {
+        !self.name_filter_str.is_empty() || !self.has_all_signal_kinds()
     }
 
     fn matching_variables(
@@ -192,7 +291,11 @@ impl VariableFilter {
         full_path: bool,
     ) -> Vec<VariableRef> {
         let mut name_filter = self.name_filter_fn();
-        if full_path {
+        if if self.name_filter_type == VariableNameFilterType::Wildcard {
+            self.name_filter_str.contains('.')
+        } else {
+            full_path
+        } {
             variables
                 .iter()
                 .filter(|&vr| self.kind_filter(vr, wave_container_opt))
@@ -203,7 +306,13 @@ impl VariableFilter {
             variables
                 .iter()
                 .filter(|&vr| self.kind_filter(vr, wave_container_opt))
-                .filter(|&vr| name_filter(&vr.name))
+                .filter(|&vr| {
+                    if let Some(index) = vr.index {
+                        name_filter(&vr.name) || name_filter(&format!("{}[{index}]", vr.name))
+                    } else {
+                        name_filter(&vr.name)
+                    }
+                })
                 .cloned()
                 .collect_vec()
         }
@@ -252,7 +361,7 @@ impl SystemState {
                     };
                     if ui
                         .button(icons::ADD_FILL)
-                        .on_hover_text("Add all variables from active Scope")
+                        .on_hover_text("Add matching signals")
                         .clicked()
                     {
                         self.add_filtered_variables(msgs, full_path);
@@ -268,6 +377,45 @@ impl SystemState {
                         self.user.variable_filter.name_filter_str.clear();
                     }
 
+                    let filter = &mut self.user.variable_filter;
+                    let icon = if filter.has_all_signal_kinds() {
+                        icons::FILTER_2_LINE
+                    } else {
+                        icons::FILTER_2_FILL
+                    };
+                    let (filter_button, _) = MenuButton::new(icon)
+                        .config(
+                            MenuConfig::new().close_behavior(PopupCloseBehavior::CloseOnClickOutside),
+                        )
+                        .ui(ui, |ui| {
+                            if ui.selectable_label(filter.has_all_signal_kinds(), "All").clicked() {
+                                filter.signal_kinds.clear();
+                                filter.include_inputs = true;
+                                filter.include_outputs = true;
+                                filter.include_inouts = true;
+                                filter.include_others = true;
+                            }
+                            for kind in enum_iterator::all::<SignalKind>() {
+                                let mut selected = filter.signal_kinds.contains(&kind);
+                                if ui.checkbox(&mut selected, kind.to_string()).changed() {
+                                    if selected {
+                                        filter.signal_kinds.push(kind);
+                                    } else {
+                                        filter.signal_kinds.retain(|selected_kind| *selected_kind != kind);
+                                    }
+                                    filter.include_inputs = true;
+                                    filter.include_outputs = true;
+                                    filter.include_inouts = true;
+                                    filter.include_others = true;
+                                }
+                            }
+                            if !full_path {
+                                ui.separator();
+                                ui.checkbox(&mut filter.search_subscopes, "Search subscopes");
+                            }
+                        });
+                    filter_button.on_hover_text("Filter by signal type");
+
                     // Create text edit with isolated style for invalid regex
                     let is_invalid = self.user.variable_filter.is_regex_and_invalid();
                     let error_msg = self.user.variable_filter.regex_error();
@@ -282,7 +430,7 @@ impl SystemState {
 
                     let mut response = ui.add(
                         TextEdit::singleline(&mut self.user.variable_filter.name_filter_str)
-                            .hint_text("Filter"),
+                            .hint_text("Find signal"),
                     );
 
                     // Restore original style immediately after rendering
@@ -295,6 +443,9 @@ impl SystemState {
                             // Use monospace font for error details as it contains position information
                             ui.label(RichText::new(err).family(epaint::FontFamily::Monospace));
                         });
+                    } else {
+                        response =
+                            response.on_hover_text("Use * for any text and ? for one character");
                     }
 
                     // Handle focus
@@ -311,63 +462,74 @@ impl SystemState {
         });
     }
 
-    fn add_filtered_variables(&mut self, msgs: &mut Vec<Message>, full_path: bool) {
-        if let Some(waves) = self.user.waves.as_ref() {
-            if full_path {
-                let variables = waves.inner.as_waves().unwrap().variables();
-                msgs.push(Message::AddVariables(
-                    self.filtered_variables(&variables, false),
-                ));
-            } else {
-                // Iterate over the reversed list to get
-                // waves in the same order as the variable
-                // list
-                if let Some(active_scope) = waves.active_scope.as_ref() {
-                    match active_scope {
-                        ScopeType::WaveScope(active_scope) => {
-                            let variables = waves
-                                .inner
-                                .as_waves()
-                                .unwrap()
-                                .variables_in_scope(active_scope);
-                            msgs.push(Message::AddVariables(
-                                self.filtered_variables(&variables, false),
-                            ));
-                        }
-                        ScopeType::StreamScope(active_scope) => {
-                            if let Transactions(inner) = &waves.inner {
-                                match active_scope {
-                                    StreamScopeRef::Root => {
-                                        for stream in inner.get_streams() {
-                                            msgs.push(Message::AddStreamOrGenerator(
-                                                TransactionStreamRef::new_stream(
-                                                    stream.id,
-                                                    stream.name.clone(),
-                                                ),
-                                            ));
-                                        }
-                                    }
-                                    StreamScopeRef::Stream(s) => {
-                                        for gen_id in
-                                            &inner.get_stream(s.stream_id).unwrap().generators
-                                        {
-                                            let generator = inner.get_generator(*gen_id).unwrap();
+    pub(crate) fn variable_panel_searches_subscopes(&self, waves: &WaveData, full_design: bool) -> bool {
+        full_design
+            || self.user.variable_filter.search_subscopes
+            || (waves.active_scope.is_none() && self.user.variable_filter.is_filtering_signals())
+    }
 
-                                            msgs.push(Message::AddStreamOrGenerator(
-                                                TransactionStreamRef::new_gen(
-                                                    generator.stream_id,
-                                                    generator.id,
-                                                    generator.name.clone(),
-                                                ),
-                                            ));
-                                        }
-                                    }
-                                    StreamScopeRef::Empty(_) => {}
-                                }
-                            }
-                        }
+    pub(crate) fn variable_panel_matches(
+        &self,
+        waves: &WaveData,
+        container: &WaveContainer,
+        full_design: bool,
+    ) -> Vec<VariableRef> {
+        let scope = match (&waves.active_scope, full_design) {
+            (Some(ScopeType::WaveScope(scope)), false) => scope.clone(),
+            _ => ScopeRef::empty(),
+        };
+        let recursive = self.variable_panel_searches_subscopes(waves, full_design);
+        let include_parameters = self.user.variable_filter.includes_parameters_in_results();
+        let mut pending_scopes = vec![scope];
+        let mut variables = Vec::new();
+        while let Some(scope) = pending_scopes.pop() {
+            variables.extend(container.variables_in_scope(&scope));
+            if include_parameters {
+                variables.extend(container.parameters_in_scope(&scope));
+            }
+            if recursive {
+                let children = if scope.has_empty_strs() {
+                    container.root_scopes()
+                } else {
+                    container.child_scopes(&scope).unwrap_or_default()
+                };
+                pending_scopes.extend(children.into_iter().rev());
+            }
+        }
+        self.filtered_variables_unsorted(&variables, recursive)
+    }
+
+    fn add_filtered_variables(&self, msgs: &mut Vec<Message>, full_path: bool) {
+        let Some(waves) = &self.user.waves else { return };
+        if let Some(container) = waves.inner.as_waves() {
+            let variables = self.variable_panel_matches(waves, container, full_path);
+            let rows = self.build_variable_rows(container, &variables);
+            if !rows.is_empty() {
+                msgs.push(Message::AddVariables(rows.into_iter().map(|row| row.variable).collect()));
+            }
+        } else if let (Transactions(inner), Some(ScopeType::StreamScope(scope))) =
+            (&waves.inner, &waves.active_scope)
+        {
+            match scope {
+                StreamScopeRef::Root => {
+                    for stream in inner.get_streams() {
+                        msgs.push(Message::AddStreamOrGenerator(TransactionStreamRef::new_stream(
+                            stream.id,
+                            stream.name.clone(),
+                        )));
                     }
                 }
+                StreamScopeRef::Stream(scope) => {
+                    for id in &inner.get_stream(scope.stream_id).unwrap().generators {
+                        let generator = inner.get_generator(*id).unwrap();
+                        msgs.push(Message::AddStreamOrGenerator(TransactionStreamRef::new_gen(
+                            generator.stream_id,
+                            generator.id,
+                            generator.name.clone(),
+                        )));
+                    }
+                }
+                StreamScopeRef::Empty(_) => {}
             }
         }
     }
@@ -419,70 +581,6 @@ impl SystemState {
                 !self.user.variable_filter.group_by_direction,
             ));
         }
-
-        ui.separator();
-
-        ui.horizontal(|ui| {
-            let input = VariableDirection::Input;
-            let output = VariableDirection::Output;
-            let inout = VariableDirection::InOut;
-
-            if ui
-                .add(
-                    Button::new(input.get_icon().unwrap())
-                        .selected(self.user.variable_filter.include_inputs),
-                )
-                .on_hover_text("Show inputs")
-                .clicked()
-            {
-                msgs.push(Message::SetVariableIOFilter(
-                    VariableIOFilterType::Input,
-                    !self.user.variable_filter.include_inputs,
-                ));
-            }
-
-            if ui
-                .add(
-                    Button::new(output.get_icon().unwrap())
-                        .selected(self.user.variable_filter.include_outputs),
-                )
-                .on_hover_text("Show outputs")
-                .clicked()
-            {
-                msgs.push(Message::SetVariableIOFilter(
-                    VariableIOFilterType::Output,
-                    !self.user.variable_filter.include_outputs,
-                ));
-            }
-
-            if ui
-                .add(
-                    Button::new(inout.get_icon().unwrap())
-                        .selected(self.user.variable_filter.include_inouts),
-                )
-                .on_hover_text("Show inouts")
-                .clicked()
-            {
-                msgs.push(Message::SetVariableIOFilter(
-                    VariableIOFilterType::InOut,
-                    !self.user.variable_filter.include_inouts,
-                ));
-            }
-
-            if ui
-                .add(
-                    Button::new(icons::GLOBAL_LINE)
-                        .selected(self.user.variable_filter.include_others),
-                )
-                .on_hover_text("Show others")
-                .clicked()
-            {
-                msgs.push(Message::SetVariableIOFilter(
-                    VariableIOFilterType::Other,
-                    !self.user.variable_filter.include_others,
-                ));
-            }
-        });
     }
 
     pub fn variable_cmp(
@@ -574,6 +672,52 @@ mod tests {
         assert!(filter_fn("test"));
         assert!(filter_fn("anything"));
         assert!(filter_fn(""));
+    }
+
+    #[test]
+    fn wildcard_filter_supports_local_and_qualified_names() {
+        let mut filter = VariableFilter::new();
+        let signals = [
+            VariableRef::from_hierarchy_string("tb.dut.tx_1_req"),
+            VariableRef::from_hierarchy_string("tb.dut.tx_10_req"),
+            VariableRef::from_hierarchy_string("tb.ctrl.tx_2_req"),
+        ];
+
+        filter.name_filter_str = "tx_?_req".into();
+        let matches = filter.matching_variables(&signals, None, true);
+        assert_eq!(matches, [signals[0].clone(), signals[2].clone()]);
+
+        filter.name_filter_str = "dut.tx_*".into();
+        let matches = filter.matching_variables(&signals, None, false);
+        assert_eq!(matches, [signals[0].clone(), signals[1].clone()]);
+
+        filter.name_filter_str = "TX_1".into();
+        assert_eq!(filter.matching_variables(&signals, None, true).len(), 2);
+    }
+
+    #[test]
+    fn signal_kind_uses_declared_direction_and_type() {
+        use surfer_translation_types::VariableEncoding;
+
+        let mut meta = VariableMeta {
+            var: VariableRef::from_hierarchy_string("tb.dut.tx_req"),
+            num_bits: Some(1),
+            variable_type: Some(VariableType::VCDWire),
+            variable_type_name: None,
+            index: None,
+            direction: None,
+            enum_map: Default::default(),
+            encoding: VariableEncoding::BitVector,
+        };
+        assert_eq!(SignalKind::of(Some(&meta)), SignalKind::Wire);
+        meta.direction = Some(VariableDirection::Output);
+        assert_eq!(SignalKind::of(Some(&meta)), SignalKind::Output);
+        meta.direction = None;
+        meta.variable_type = Some(VariableType::VCDReg);
+        assert_eq!(SignalKind::of(Some(&meta)), SignalKind::Register);
+        meta.variable_type = Some(VariableType::VCDParameter);
+        assert_eq!(SignalKind::of(Some(&meta)), SignalKind::Parameter);
+        assert_eq!(SignalKind::of(None), SignalKind::Other);
     }
 
     #[test]
@@ -823,7 +967,7 @@ mod tests {
     fn test_default_filter_settings() {
         let filter = VariableFilter::new();
 
-        assert_eq!(filter.name_filter_type, VariableNameFilterType::Contain);
+        assert_eq!(filter.name_filter_type, VariableNameFilterType::Wildcard);
         assert_eq!(filter.name_filter_str, "");
         assert!(filter.name_filter_case_insensitive);
 

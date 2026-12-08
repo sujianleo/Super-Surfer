@@ -115,6 +115,7 @@ use crate::displayed_item_tree::VisibleItemIndex;
 use crate::drawing_canvas::TxDrawingCommands;
 use crate::frame_buffer::{FrameBufferColorMode, FrameBufferContent, build_frame_buffer_content};
 use crate::message::Message;
+use crate::message::SignalStyleChange;
 use crate::transaction_container::{TransactionRef, TransactionStreamRef};
 use crate::translation::{AnyTranslator, all_translators};
 use crate::variable_filter::{VariableIOFilterType, VariableNameFilterType};
@@ -294,6 +295,9 @@ impl SystemState {
             }
             Message::ExpandScope(scope_ref) => {
                 *self.scope_ref_to_expand.borrow_mut() = Some(scope_ref);
+            }
+            Message::TraceWcpVariable(item, action) => {
+                self.trace_wcp_variable(item, action);
             }
             Message::AddVariables(vars) => {
                 if !vars.is_empty() {
@@ -683,6 +687,16 @@ impl SystemState {
                     waves.remove_displayed_item(*id);
                 }
             }
+            Message::ClearSignals => {
+                let waves = self.user.waves.as_ref()?;
+                if waves.displayed_items.values().any(|item| {
+                    matches!(item, DisplayedItem::Variable(_) | DisplayedItem::Placeholder(_))
+                }) {
+                    self.save_current_canvas("Clear signals".to_owned());
+                    self.user.waves.as_mut()?.clear_signal_rows();
+                    self.invalidate_draw_commands();
+                }
+            }
             Message::MoveFocusedItem(direction, count) => {
                 self.save_current_canvas(format!("Move item {direction}, {count}"));
                 self.invalidate_draw_commands();
@@ -876,37 +890,58 @@ impl SystemState {
                 waves.items_tree.xselect_all_visible(false);
             }
             Message::ItemColorChange(vidx, color_name) => {
-                self.save_current_canvas(format!(
-                    "Change item color to {}",
-                    color_name.clone().unwrap_or("default".into())
-                ));
-                self.invalidate_draw_commands();
+                let waves = self.user.waves.as_ref()?;
+                let items = match vidx {
+                    MessageTarget::Explicit(index) => {
+                        vec![waves.items_tree.get_visible(index)?.item_ref]
+                    }
+                    MessageTarget::CurrentSelection => Self::focused_and_selected_items(waves),
+                };
+                self.change_item_colors(&items, color_name);
+            }
+            Message::OpenSignalColorPicker => {
+                self.signal_color_picker = self.signal_color_targets();
+            }
+            Message::ApplySignalStyle(change) => {
+                let undo = match &change {
+                    SignalStyleChange::Color(color) => format!("Change item color to {color}"),
+                    SignalStyleChange::LineWidth(width) => {
+                        format!("Change signal line width to {}", width.points())
+                    }
+                    SignalStyleChange::Reset => "Reset signal color and line width".to_owned(),
+                };
+                self.save_current_canvas(undo);
                 let waves = self.user.waves.as_mut()?;
-
-                match vidx {
-                    MessageTarget::Explicit(vidx) => {
-                        let node = waves.items_tree.get_visible(vidx)?;
-                        waves
-                            .displayed_items
-                            .entry(node.item_ref)
-                            .and_modify(|item| item.set_color(&color_name));
-                    }
-                    MessageTarget::CurrentSelection => {
-                        if let Some(focused) = waves.focused_item {
-                            let node = waves.items_tree.get_visible(focused)?;
-                            waves
-                                .displayed_items
-                                .entry(node.item_ref)
-                                .and_modify(|item| item.set_color(&color_name));
-                        }
-
-                        for node in waves.items_tree.iter_visible_selected() {
-                            waves
-                                .displayed_items
-                                .entry(node.item_ref)
-                                .and_modify(|item| item.set_color(&color_name));
+                for item in &self.signal_color_picker {
+                    if let Some(DisplayedItem::Variable(variable)) =
+                        waves.displayed_items.get_mut(item)
+                    {
+                        match &change {
+                            SignalStyleChange::Color(color) => {
+                                variable.color = Some(color.clone());
+                            }
+                            SignalStyleChange::LineWidth(width) => variable.line_width = Some(*width),
+                            SignalStyleChange::Reset => {
+                                variable.color = None;
+                                variable.line_width = None;
+                            }
                         }
                     }
+                }
+                self.invalidate_draw_commands();
+            }
+            Message::CycleSignalColor => {
+                let items = self.signal_color_targets();
+                let waves = self.user.waves.as_ref()?;
+                let current = waves.displayed_items.get(items.first()?)?.color();
+                let palette = self.signal_color_palette();
+                if let Some((first, _)) = palette.first() {
+                    let next = palette
+                        .iter()
+                        .skip_while(|(name, _)| Some(name.as_str()) != current)
+                        .nth(1)
+                        .map_or(*first, |(name, _)| *name);
+                    self.change_item_colors(&items, Some(next.clone()));
                 }
             }
             Message::ItemNameChange(vidx, name) => {
@@ -2250,6 +2285,67 @@ impl SystemState {
             Message::AddCharToPrompt(c) => *self.char_to_add_to_prompt.borrow_mut() = Some(c),
         }
         Some(())
+    }
+
+    fn focused_and_selected_items(waves: &WaveData) -> Vec<DisplayedItemRef> {
+        waves
+            .focused_item
+            .and_then(|index| waves.items_tree.get_visible(index))
+            .into_iter()
+            .chain(waves.items_tree.iter_visible_selected())
+            .map(|node| node.item_ref)
+            .unique()
+            .collect()
+    }
+
+    fn signal_color_targets(&self) -> Vec<DisplayedItemRef> {
+        let Some(waves) = &self.user.waves else {
+            return vec![];
+        };
+        Self::focused_and_selected_items(waves)
+            .into_iter()
+            .filter(|item| {
+                matches!(waves.displayed_items.get(item), Some(DisplayedItem::Variable(_)))
+            })
+            .collect()
+    }
+
+    fn signal_color_palette(&self) -> Vec<(&String, &egui::Color32)> {
+        const COLOR_ORDER: [&str; 16] = [
+            "Red", "Orange", "Amber", "Yellow", "Lime", "Green", "Mint", "Teal",
+            "Cyan", "Blue", "Indigo", "Violet", "Magenta", "Pink", "Gray", "White",
+        ];
+
+        self.user
+            .config
+            .theme
+            .colors
+            .iter()
+            .sorted_by_key(|(name, _)| {
+                let index = COLOR_ORDER
+                    .iter()
+                    .position(|color| *color == name.as_str())
+                    .unwrap_or(COLOR_ORDER.len());
+                (index, *name)
+            })
+            .collect()
+    }
+
+    fn change_item_colors(&mut self, items: &[DisplayedItemRef], color_name: Option<String>) {
+        if items.is_empty() || self.user.waves.is_none() {
+            return;
+        }
+        self.save_current_canvas(format!(
+            "Change item color to {}",
+            color_name.as_deref().unwrap_or("default")
+        ));
+        let waves = self.user.waves.as_mut().unwrap();
+        for item in items {
+            if let Some(item) = waves.displayed_items.get_mut(item) {
+                item.set_color(&color_name);
+            }
+        }
+        self.invalidate_draw_commands();
     }
 
     fn add_scope_as_group(

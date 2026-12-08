@@ -826,6 +826,7 @@ impl SystemState {
             cfg: &cfg,
             to_screen: &|x, y| to_screen.transform_pos(Pos2::new(x, y)),
             theme: &self.user.config.theme,
+            signal_line_width_override: None,
         };
 
         let sorted_drawing_infos = Self::sorted_drawing_infos(waves);
@@ -962,6 +963,10 @@ impl SystemState {
             match drawing_info {
                 ItemDrawingInfo::Variable(variable_info) => {
                     if let Some(commands) = draw_commands.get(&variable_info.displayed_field_ref) {
+                        ctx.signal_line_width_override = match displayed_item {
+                            Some(DisplayedItem::Variable(variable)) => variable.line_width,
+                            _ => None,
+                        };
                         let height_scaling_factor = displayed_item.map_or(
                             1.0,
                             super::displayed_item::DisplayedItem::height_scaling_factor,
@@ -1065,6 +1070,7 @@ impl SystemState {
                                 );
                             }
                         }
+                        ctx.signal_line_width_override = None;
                     }
                 }
                 ItemDrawingInfo::Divider(_) | ItemDrawingInfo::Group(_) => {
@@ -1333,7 +1339,7 @@ impl SystemState {
                 DinotraceDrawingStyle::Normal => {
                     let stroke = Stroke {
                         color,
-                        width: self.user.config.theme.linewidth,
+                        width: ctx.signal_line_width(),
                     };
 
                     ctx.painter.add(PathShape::line(points, stroke));
@@ -1341,11 +1347,11 @@ impl SystemState {
                 DinotraceDrawingStyle::AllOnes => {
                     let stroke_thick = Stroke {
                         color,
-                        width: self.user.config.theme.thick_linewidth,
+                        width: ctx.thick_signal_line_width(),
                     };
                     let stroke = Stroke {
                         color,
-                        width: self.user.config.theme.linewidth,
+                        width: ctx.signal_line_width(),
                     };
                     ctx.painter
                         .add(PathShape::line(points[0..4].to_vec(), stroke_thick));
@@ -1355,7 +1361,7 @@ impl SystemState {
                 DinotraceDrawingStyle::AllZeros => {
                     let stroke_thick = Stroke {
                         color,
-                        width: self.user.config.theme.thick_linewidth,
+                        width: ctx.thick_signal_line_width(),
                     };
                     ctx.painter
                         .add(PathShape::line(points[3..7].to_vec(), stroke_thick));
@@ -1417,6 +1423,7 @@ impl SystemState {
                 new_result
                     .value
                     .bool_drawing_spec(color, &self.user.config.theme, new_result.kind);
+            let line_width = ctx.signal_line_width();
 
             if let (Some(old_bg), true) = (old_bg, draw_background) {
                 ctx.painter.add(RectShape::new(
@@ -1426,7 +1433,7 @@ impl SystemState {
                             *new_x,
                             offset
                                 + ctx.cfg.line_height * height_scaling_factor
-                                + ctx.theme.linewidth / 2.,
+                                + line_width / 2.,
                         ),
                     },
                     CornerRadius::ZERO,
@@ -1438,7 +1445,7 @@ impl SystemState {
 
             let stroke = Stroke {
                 color: old_color,
-                width: self.user.config.theme.linewidth,
+                width: line_width,
             };
 
             if force_anti_alias {
@@ -1485,7 +1492,7 @@ impl SystemState {
 
             let stroke = Stroke {
                 color,
-                width: self.user.config.theme.linewidth,
+                width: ctx.signal_line_width(),
             };
 
             // Draw both at old_x and new_x lines until the drawing commands are reworked to deal with this as a special case

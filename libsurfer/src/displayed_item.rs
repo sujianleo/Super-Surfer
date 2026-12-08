@@ -167,12 +167,35 @@ impl AnalogVarState {
     }
 }
 
+#[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
+pub enum SignalLineWidth {
+    Thin,
+    Regular,
+    Bold,
+    Heavy,
+}
+
+impl SignalLineWidth {
+    pub(crate) const OPTIONS: [Self; 4] = [Self::Thin, Self::Regular, Self::Bold, Self::Heavy];
+
+    pub(crate) fn points(self) -> f32 {
+        match self {
+            Self::Thin => 1.0,
+            Self::Regular => 2.0,
+            Self::Bold => 3.0,
+            Self::Heavy => 4.0,
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone)]
 pub struct DisplayedVariable {
     pub variable_ref: VariableRef,
     #[serde(skip)]
     pub info: VariableInfo,
     pub color: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line_width: Option<SignalLineWidth>,
     pub background_color: Option<String>,
     pub display_name: String,
     pub display_name_type: VariableNameType,
@@ -236,6 +259,7 @@ impl DisplayedVariable {
         DisplayedPlaceholder {
             variable_ref: self.variable_ref,
             color: self.color,
+            line_width: self.line_width,
             background_color: self.background_color,
             display_name: self.display_name,
             display_name_type: self.display_name_type,
@@ -300,6 +324,8 @@ pub struct DisplayedTimeLine {
 pub struct DisplayedPlaceholder {
     pub variable_ref: VariableRef,
     pub color: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line_width: Option<SignalLineWidth>,
     pub background_color: Option<String>,
     pub display_name: String,
     pub display_name_type: VariableNameType,
@@ -321,6 +347,7 @@ impl DisplayedPlaceholder {
             variable_ref: updated_variable_ref,
             info: variable_info,
             color: self.color,
+            line_width: self.line_width,
             background_color: self.background_color,
             display_name: self.display_name,
             display_name_type: self.display_name_type,
@@ -378,6 +405,8 @@ pub struct DisplayedGroup {
     pub background_color: Option<String>,
     pub content: Vec<DisplayedItemRef>,
     pub is_open: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trace_source: Option<DisplayedItemRef>,
 }
 
 impl DisplayedGroup {
@@ -462,12 +491,12 @@ impl DisplayedItem {
                     .and_then(|f| f.field.last())
                     .cloned()
                     .unwrap_or_else(|| self.name());
-                RichText::new(name)
-                    .color(color)
-                    .line_height(Some(
-                        config.layout.waveforms_line_height * self.height_scaling_factor(),
-                    ))
-                    .append_to(layout_job, style, FontSelection::Default, Align::Center);
+                RichText::new(name).color(color).append_to(
+                    layout_job,
+                    style,
+                    FontSelection::Default,
+                    Align::Center,
+                );
             }
             DisplayedItem::TimeLine(_) | DisplayedItem::Divider(_) => {
                 RichText::new(self.name()).color(color).italics().append_to(

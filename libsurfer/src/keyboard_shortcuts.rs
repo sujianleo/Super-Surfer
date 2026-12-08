@@ -1,11 +1,12 @@
 use core::f32;
-use egui::{KeyboardShortcut, ModifierNames, Modifiers, Vec2};
+use egui::{Event, KeyboardShortcut, ModifierNames, Modifiers, Vec2};
 use eyre::Result;
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::SystemState;
 use crate::message::{Message, MessageTarget};
 use crate::wave_data::{PER_SCROLL_EVENT, SCROLL_EVENTS_PER_PAGE};
+use crate::wcp::wcp_handler::WcpTraceAction;
 
 // Table-driven dispatch action enum
 #[derive(Clone, Copy, Debug)]
@@ -33,6 +34,7 @@ pub enum ShortcutAction {
     ScrollUp,
     ScrollDown,
     DeleteSelected,
+    ClearSignals,
     MarkerAdd,
     ToggleMenu,
     ShowCommandPrompt,
@@ -40,6 +42,10 @@ pub enum ShortcutAction {
     DividerAdd,
     ZoomToFit,
     GoToTime,
+    AddDrivers,
+    AddLoads,
+    SelectSignalColor,
+    CycleSignalColor,
 }
 
 // Cached dispatch table entry: (action, modifier_priority)
@@ -97,6 +103,8 @@ pub struct SurferShortcuts {
     pub scroll_down: Vec<KeyboardShortcut>,
     #[serde(with = "keyboard_shortcuts_serde")]
     pub delete_selected: Vec<KeyboardShortcut>,
+    #[serde(default, with = "keyboard_shortcuts_serde")]
+    pub clear_signals: Vec<KeyboardShortcut>,
     #[serde(with = "keyboard_shortcuts_serde")]
     pub marker_add: Vec<KeyboardShortcut>,
     #[serde(with = "keyboard_shortcuts_serde")]
@@ -111,6 +119,14 @@ pub struct SurferShortcuts {
     pub zoom_to_fit: Vec<KeyboardShortcut>,
     #[serde(with = "keyboard_shortcuts_serde")]
     pub go_to_time: Vec<KeyboardShortcut>,
+    #[serde(default, with = "keyboard_shortcuts_serde")]
+    pub add_drivers: Vec<KeyboardShortcut>,
+    #[serde(default, with = "keyboard_shortcuts_serde")]
+    pub add_loads: Vec<KeyboardShortcut>,
+    #[serde(default, with = "keyboard_shortcuts_serde")]
+    pub select_signal_color: Vec<KeyboardShortcut>,
+    #[serde(default, with = "keyboard_shortcuts_serde")]
+    pub cycle_signal_color: Vec<KeyboardShortcut>,
 
     #[serde(skip)]
     cached_dispatch_table: Vec<DispatchEntry>,
@@ -238,6 +254,10 @@ impl SurferShortcuts {
                 priority: modifier_priority(&self.delete_selected),
             },
             DispatchEntry {
+                action: ShortcutAction::ClearSignals,
+                priority: modifier_priority(&self.clear_signals),
+            },
+            DispatchEntry {
                 action: ShortcutAction::MarkerAdd,
                 priority: modifier_priority(&self.marker_add),
             },
@@ -264,6 +284,22 @@ impl SurferShortcuts {
             DispatchEntry {
                 action: ShortcutAction::GoToTime,
                 priority: modifier_priority(&self.go_to_time),
+            },
+            DispatchEntry {
+                action: ShortcutAction::AddDrivers,
+                priority: modifier_priority(&self.add_drivers),
+            },
+            DispatchEntry {
+                action: ShortcutAction::AddLoads,
+                priority: modifier_priority(&self.add_loads),
+            },
+            DispatchEntry {
+                action: ShortcutAction::SelectSignalColor,
+                priority: modifier_priority(&self.select_signal_color),
+            },
+            DispatchEntry {
+                action: ShortcutAction::CycleSignalColor,
+                priority: modifier_priority(&self.cycle_signal_color),
             },
         ]);
 
@@ -297,6 +333,7 @@ impl SurferShortcuts {
             ShortcutAction::ScrollUp => &self.scroll_up,
             ShortcutAction::ScrollDown => &self.scroll_down,
             ShortcutAction::DeleteSelected => &self.delete_selected,
+            ShortcutAction::ClearSignals => &self.clear_signals,
             ShortcutAction::MarkerAdd => &self.marker_add,
             ShortcutAction::ToggleMenu => &self.toggle_menu,
             ShortcutAction::ShowCommandPrompt => &self.show_command_prompt,
@@ -304,6 +341,10 @@ impl SurferShortcuts {
             ShortcutAction::DividerAdd => &self.divider_add,
             ShortcutAction::ZoomToFit => &self.zoom_to_fit,
             ShortcutAction::GoToTime => &self.go_to_time,
+            ShortcutAction::AddDrivers => &self.add_drivers,
+            ShortcutAction::AddLoads => &self.add_loads,
+            ShortcutAction::SelectSignalColor => &self.select_signal_color,
+            ShortcutAction::CycleSignalColor => &self.cycle_signal_color,
         }
     }
 
@@ -467,6 +508,25 @@ impl SurferShortcuts {
             ShortcutAction::GoToTime => {
                 msgs.push(Message::SetRequestTimeEditFocus(true));
             }
+            ShortcutAction::AddDrivers | ShortcutAction::AddLoads => {
+                let Some(waves) = &state.user.waves else {
+                    return;
+                };
+                let Some(node) = waves
+                    .focused_item
+                    .and_then(|index| waves.items_tree.get_visible(index))
+                else {
+                    return;
+                };
+                let trace_action = match action {
+                    ShortcutAction::AddDrivers => WcpTraceAction::Drivers,
+                    _ => WcpTraceAction::Loads,
+                };
+                msgs.push(Message::TraceWcpVariable(node.item_ref, trace_action));
+            }
+            ShortcutAction::ClearSignals => msgs.push(Message::ClearSignals),
+            ShortcutAction::SelectSignalColor => msgs.push(Message::OpenSignalColorPicker),
+            ShortcutAction::CycleSignalColor => msgs.push(Message::CycleSignalColor),
         }
     }
 
@@ -476,7 +536,23 @@ impl SurferShortcuts {
             if self
                 .shortcuts_for_action(entry.action)
                 .iter()
-                .any(|shortcut| ctx.input_mut(|i| i.consume_shortcut(shortcut)))
+                .any(|shortcut| {
+                    ctx.input_mut(|input| {
+                        if !matches!(entry.action, ShortcutAction::ClearSignals) {
+                            return input.consume_shortcut(shortcut);
+                        }
+                        let previous_count = input.events.len();
+                        input.events.retain(|event| {
+                            !matches!(
+                                event,
+                                Event::Key { key, modifiers, pressed: true, .. }
+                                    if *key == shortcut.logical_key
+                                        && modifiers.matches_exact(shortcut.modifiers)
+                            )
+                        });
+                        input.events.len() != previous_count
+                    })
+                })
             {
                 self.execute_action(entry.action, msgs, state);
             }

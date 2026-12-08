@@ -640,7 +640,7 @@ impl RenderContext {
         ctx: &DrawingContext,
     ) -> Self {
         Self {
-            stroke: Stroke::new(ctx.theme.linewidth, color),
+            stroke: Stroke::new(ctx.signal_line_width(), color),
             min_val,
             max_val,
             min_valid_pixel,

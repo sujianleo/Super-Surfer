@@ -218,8 +218,11 @@ fn key_listing(ui: &mut Ui, shortcuts: &SurferShortcuts) {
     let scroll_up = shortcuts.format_shortcut(ShortcutAction::ScrollUp);
     let scroll_down = shortcuts.format_shortcut(ShortcutAction::ScrollDown);
     let delete_selected = shortcuts.format_shortcut(ShortcutAction::DeleteSelected);
+    let clear_signals = shortcuts.format_shortcut(ShortcutAction::ClearSignals);
     let toggle_menu = shortcuts.format_shortcut(ShortcutAction::ToggleMenu);
     let divider_add = shortcuts.format_shortcut(ShortcutAction::DividerAdd);
+    let select_signal_color = shortcuts.format_shortcut(ShortcutAction::SelectSignalColor);
+    let cycle_signal_color = shortcuts.format_shortcut(ShortcutAction::CycleSignalColor);
     #[cfg(not(target_arch = "wasm32"))]
     let ui_zoom_in = shortcuts.format_shortcut(ShortcutAction::UiZoomIn);
     #[cfg(not(target_arch = "wasm32"))]
@@ -249,6 +252,8 @@ fn key_listing(ui: &mut Ui, shortcuts: &SurferShortcuts) {
         ("", "Alt+k/⬆", "Move focus up"),
         ("", "Alt+j/⬇", "Move focus down"),
         ("", &selected_item_toggle, "Add focused item to selection"),
+        ("", &select_signal_color, "Choose signal color"),
+        ("", &cycle_signal_color, "Cycle signal color"),
         ("", "Ctrl+Alt+k/⬆", "Extend selection up"),
         ("", "Ctrl+Alt+j/⬇", "Extend selection down"),
         ("", &undo, "Undo last change"),
@@ -258,6 +263,7 @@ fn key_listing(ui: &mut Ui, shortcuts: &SurferShortcuts) {
         ("", "Ctrl+0-9", "Add numbered marker"),
         ("", "0-9", "Center view at numbered marker"),
         ("", &divider_add, "Add divider"),
+        ("", &clear_signals, "Clear all displayed signals"),
         (icons::REWIND_START_FILL, &goto_start, "Go to start"),
         (icons::FORWARD_END_FILL, &goto_end, "Go to end"),
         (icons::REFRESH_LINE, &reload_waveform, "Reload waveform"),

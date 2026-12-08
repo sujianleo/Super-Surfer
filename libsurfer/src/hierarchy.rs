@@ -53,7 +53,7 @@ pub enum ScopeExpandType {
     CollapseAll,
 }
 
-use crate::variable_filter::VariableNameFilterType;
+use crate::variable_filter::{SignalKind, VariableNameFilterType};
 use crate::wave_source::WaveSource;
 
 #[derive(Clone)]
@@ -77,6 +77,9 @@ pub(crate) struct AllVariableCacheKey {
     include_inouts: bool,
     include_others: bool,
     group_by_direction: bool,
+    signal_kinds: Vec<SignalKind>,
+    full_design: bool,
+    active_scope: Option<ScopeType>,
 }
 
 impl SystemState {
@@ -181,6 +184,12 @@ impl SystemState {
     }
 
     fn draw_variables(&mut self, msgs: &mut Vec<Message>, ui: &mut Ui) {
+        if self.user.waves.as_ref().is_some_and(|waves| {
+            waves.inner.is_waves() && self.variable_panel_searches_subscopes(waves, false)
+        }) {
+            self.draw_all_variables(msgs, ui, false);
+            return;
+        }
         if let Some(waves) = &self.user.waves {
             let empty_scope = if waves.inner.is_waves() {
                 ScopeType::WaveScope(ScopeRef::empty())
@@ -193,15 +202,14 @@ impl SystemState {
                     let Some(wave_container) = waves.inner.as_waves() else {
                         return;
                     };
-                    let variables = self.filtered_variables_unsorted(
-                        &wave_container.variables_in_scope(scope),
-                        false,
-                    );
+                    let variables = self.variable_panel_matches(waves, wave_container, false);
                     let variable_rows = self.build_variable_rows(wave_container, &variables);
                     // Draw header before scroll area
                     self.draw_variable_list_header(ui);
                     // Parameters shown in variable list
-                    if self.parameter_display_location() == ParameterDisplayLocation::Variables {
+                    if self.parameter_display_location() == ParameterDisplayLocation::Variables
+                        && !self.user.variable_filter.includes_parameters_in_results()
+                    {
                         let parameters = wave_container.parameters_in_scope(scope);
                         if !parameters.is_empty() {
                             ScrollArea::both()
@@ -221,6 +229,10 @@ impl SystemState {
                                 });
                             return; // Early exit
                         }
+                    }
+                    if variable_rows.is_empty() && self.user.variable_filter.is_filtering_signals()
+                    {
+                        ui.weak("No matching signals");
                     }
                     // Parameters not shown here or no parameters: use fast approach only drawing visible rows
                     let row_height = ui
@@ -326,7 +338,7 @@ impl SystemState {
                         self.draw_variable_filter_edit(ui, msgs, true);
                     });
                     ui.add_space(3.0);
-                    self.draw_all_variables(msgs, ui);
+                    self.draw_all_variables(msgs, ui, true);
                 });
             },
         );
@@ -334,14 +346,14 @@ impl SystemState {
 
     fn make_all_variable_cache_key(
         &self,
-        cache_generation: u64,
-        wave_source: &WaveSource,
+        waves: &WaveData,
+        full_design: bool,
     ) -> AllVariableCacheKey {
         let f = &self.user.variable_filter;
         AllVariableCacheKey {
-            cache_generation,
+            cache_generation: waves.cache_generation,
             translator_generation: self.translator_generation,
-            wave_source: wave_source.clone(),
+            wave_source: waves.source.clone(),
             filter_str: f.name_filter_str.clone(),
             filter_type: f.name_filter_type.clone(),
             case_insensitive: f.name_filter_case_insensitive,
@@ -350,22 +362,29 @@ impl SystemState {
             include_inouts: f.include_inouts,
             include_others: f.include_others,
             group_by_direction: f.group_by_direction,
+            signal_kinds: f.signal_kinds.clone(),
+            full_design,
+            active_scope: if full_design {
+                None
+            } else {
+                waves.active_scope.clone()
+            },
         }
     }
 
-    fn draw_all_variables(&mut self, msgs: &mut Vec<Message>, ui: &mut Ui) {
+    fn draw_all_variables(&mut self, msgs: &mut Vec<Message>, ui: &mut Ui, full_design: bool) {
         // Phase 1: Rebuild the row cache only when the key changes.
         // wave_container borrows self.user.waves; all_variable_rows_cache is a disjoint field.
         if let Some(waves) = &self.user.waves
             && let DataContainer::Waves(wave_container) = &waves.inner
         {
-            let key = self.make_all_variable_cache_key(waves.cache_generation, &waves.source);
+            let key = self.make_all_variable_cache_key(waves, full_design);
             let is_stale = self
                 .all_variable_rows_cache
                 .as_ref()
                 .is_none_or(|(k, _)| k != &key);
             if is_stale {
-                let variables = self.filtered_variables_unsorted(&wave_container.variables(), true);
+                let variables = self.variable_panel_matches(waves, wave_container, full_design);
                 let rows = self.build_variable_rows(wave_container, &variables);
                 self.all_variable_rows_cache = Some((key, Rc::new(rows)));
             }
@@ -385,6 +404,10 @@ impl SystemState {
                         .max(ui.text_style_height(&TextStyle::Body));
                     // Draw header before scroll area
                     self.draw_variable_list_header(ui);
+                    if variable_rows.is_empty() && self.user.variable_filter.is_filtering_signals()
+                    {
+                        ui.weak("No matching signals");
+                    }
                     ScrollArea::both()
                         .auto_shrink([false; 2])
                         .id_salt("variables")
@@ -718,7 +741,7 @@ impl SystemState {
         );
     }
 
-    fn build_variable_rows(
+    pub(crate) fn build_variable_rows(
         &self,
         wave_container: &WaveContainer,
         variables: &[VariableRef],
@@ -878,7 +901,7 @@ impl SystemState {
                             self.user.config.theme.foreground,
                             char_width_mono,
                             space_for_name,
-                            self.user.config.layout.waveforms_line_height,
+                            Some(self.user.config.layout.waveforms_line_height),
                         );
 
                         label.append(&index, 0.0, text_format.clone());

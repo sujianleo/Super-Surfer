@@ -43,6 +43,14 @@ Pink = "c586c0"
 Orange = "ce9178"
 Gray = "808080"
 Violet = "646695"
+Amber = "e6a23c"
+Lime = "a6cf55"
+Mint = "7be2af"
+Teal = "2fb3aa"
+Cyan = "42cfe9"
+Indigo = "7786ef"
+Magenta = "de5bb2"
+White = "edf2f7"
 
 [ticks]
 style = { color="222222", width=2 }

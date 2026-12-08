@@ -161,8 +161,14 @@ impl DisplayedItemTree {
         self.items.is_empty()
     }
 
-    pub fn iter(&self) -> impl Iterator<Item = &Node> + use<'_> {
+    pub fn iter(&self) -> impl DoubleEndedIterator<Item = &Node> + use<'_> {
         self.items.iter()
+    }
+
+    /// Retain nodes in their current positions in the hierarchy.
+    /// A removed node must have no retained descendants.
+    pub(crate) fn retain(&mut self, keep: impl FnMut(&Node) -> bool) {
+        self.items.retain(keep);
     }
 
     /// Iterate through all visible items

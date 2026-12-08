@@ -20,6 +20,7 @@ use crate::{
     state::UserState,
     time::TimeInputState,
     translation::{TranslatorList, all_translators},
+    wcp::wcp_handler::WcpTraceState,
     wave_container::VariableRef,
     wave_source::{LoadOptions, LoadProgress},
 };
@@ -59,6 +60,8 @@ pub struct SystemState {
     pub(crate) wcp_running_signal: Arc<AtomicBool>,
     pub(crate) wcp_greeted_signal: Arc<AtomicBool>,
     pub(crate) wcp_client_capabilities: WcpClientCapabilities,
+    pub(crate) wcp_trace: WcpTraceState,
+    pub(crate) signal_color_picker: Vec<DisplayedItemRef>,
 
     /// The draw commands for every variable currently selected
     // For performance reasons, these need caching so we have them in a RefCell for interior
@@ -148,6 +151,8 @@ impl SystemState {
             wcp_running_signal: Arc::new(AtomicBool::new(false)),
             wcp_greeted_signal: Arc::new(AtomicBool::new(false)),
             wcp_client_capabilities: WcpClientCapabilities::new(),
+            wcp_trace: WcpTraceState::default(),
+            signal_color_picker: vec![],
             gesture_start_location: None,
             measure_start_location: None,
             batch_messages: VecDeque::new(),

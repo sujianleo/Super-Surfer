@@ -480,6 +480,7 @@ impl WaveData {
                 variable_ref: variable.clone(),
                 info,
                 color: None,
+                line_width: None,
                 background_color: None,
                 display_name: variable.name.clone(),
                 display_name_type: variable_name_type.unwrap_or(self.default_variable_name_type),
@@ -551,6 +552,31 @@ impl WaveData {
         });
     }
 
+    pub(crate) fn clear_signal_rows(&mut self) {
+        let focused = self
+            .focused_item
+            .and_then(|index| self.items_tree.get_visible(index))
+            .map(|node| node.item_ref);
+        let mut next_retained_level = None;
+        for node in self.items_tree.iter().rev() {
+            match self.displayed_items.get(&node.item_ref) {
+                Some(DisplayedItem::Variable(_) | DisplayedItem::Placeholder(_)) => {
+                    self.displayed_items.remove(&node.item_ref);
+                }
+                Some(DisplayedItem::Group(group))
+                    if group.trace_source.is_some()
+                        && next_retained_level.is_none_or(|level| level <= node.level) =>
+                {
+                    self.displayed_items.remove(&node.item_ref);
+                }
+                _ => next_retained_level = Some(node.level),
+            }
+        }
+        self.items_tree
+            .retain(|node| self.displayed_items.contains_key(&node.item_ref));
+        self.focused_item = focused.and_then(|item| self.get_displayed_item_index(&item));
+    }
+
     pub fn add_divider(&mut self, name: Option<String>, vidx: Option<VisibleItemIndex>) {
         self.insert_item(
             DisplayedItem::Divider(DisplayedDivider {
@@ -587,6 +613,7 @@ impl WaveData {
                 background_color: None,
                 content: vec![],
                 is_open: false,
+                trace_source: None,
             }),
             target_position,
             true,

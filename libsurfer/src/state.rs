@@ -367,6 +367,7 @@ impl SystemState {
         }
         self.invalidate_draw_commands();
 
+        self.signal_color_picker.clear();
         self.user.waves = Some(new_wave);
         // Update window title with waveform name
         let title = match &filename_for_title {
@@ -435,6 +436,7 @@ impl SystemState {
 
         self.user.config.theme.alt_frequency = 0;
         self.user.wanted_timeunit = new_transaction_streams.inner.metadata().timescale.unit;
+        self.signal_color_picker.clear();
         self.user.waves = Some(new_transaction_streams);
     }
 
@@ -628,7 +630,7 @@ impl SystemState {
         let running_signal_copy = self.wcp_running_signal.clone();
         running_signal_copy.store(true, std::sync::atomic::Ordering::Relaxed);
         let greeted_signal_copy = self.wcp_greeted_signal.clone();
-        greeted_signal_copy.store(true, std::sync::atomic::Ordering::Relaxed);
+        greeted_signal_copy.store(false, std::sync::atomic::Ordering::Relaxed);
 
         let ctx = self.context.clone();
         let address = address.unwrap_or(self.user.config.wcp.address.clone());

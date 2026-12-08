@@ -28,7 +28,7 @@ use crate::{
     clock_highlighting::ClockHighlightType,
     config::ArrowKeyBindings,
     dialog::{OpenSiblingStateFileDialog, ReloadWaveformDialog},
-    displayed_item::{DisplayedFieldRef, DisplayedItemRef},
+    displayed_item::{DisplayedFieldRef, DisplayedItemRef, SignalLineWidth},
     file_dialog::OpenMode,
     hierarchy::HierarchyStyle,
     time::{TimeStringFormatting, TimeUnit},
@@ -36,6 +36,7 @@ use crate::{
     variable_name_type::VariableNameType,
     wave_container::{AnalogCacheKey, ScopeRef, VariableRef, WaveContainer},
     wave_source::{CxxrtlKind, LoadOptions, WaveFormat},
+    wcp::wcp_handler::WcpTraceAction,
     wellen::{BodyResult, HeaderResult, LoadSignalsResult},
 };
 
@@ -46,6 +47,13 @@ type CommandCount = usize;
 pub enum MessageTarget<T> {
     Explicit(T),
     CurrentSelection,
+}
+
+#[derive(Debug)]
+pub enum SignalStyleChange {
+    Color(String),
+    LineWidth(SignalLineWidth),
+    Reset,
 }
 
 impl<T> From<MessageTarget<T>> for Option<T> {
@@ -76,6 +84,8 @@ pub enum Message {
     ExpandScope(ScopeExpandType),
     /// Add one or more variables to wave view.
     AddVariables(Vec<VariableRef>),
+    #[serde(skip)]
+    TraceWcpVariable(DisplayedItemRef, WcpTraceAction),
     /// Add scope to wave view. If second argument is true, add subscopes recursively.
     AddScope(ScopeRef, bool),
     /// Add scope to wave view as a group. If second argument is true, add subscopes recursively.
@@ -89,6 +99,7 @@ pub enum Message {
     InvalidateCount,
     RemoveVisibleItems(MessageTarget<VisibleItemIndex>),
     RemoveItems(Vec<DisplayedItemRef>),
+    ClearSignals,
     /// Focus a wave/item.
     FocusItem(VisibleItemIndex),
     ItemSelectRange(VisibleItemIndex),
@@ -109,6 +120,12 @@ pub enum Message {
     ItemSelectionClear,
     /// Change color of waves/items. If first argument is None, change for selected items. If second argument is None, change to default value.
     ItemColorChange(MessageTarget<VisibleItemIndex>, Option<String>),
+    #[serde(skip)]
+    OpenSignalColorPicker,
+    #[serde(skip)]
+    ApplySignalStyle(SignalStyleChange),
+    #[serde(skip)]
+    CycleSignalColor,
     /// Change background color of waves/items. If first argument is None, change for selected items. If second argument is None, change to default value.
     ItemBackgroundColorChange(MessageTarget<VisibleItemIndex>, Option<String>),
     ItemNameChange(Option<VisibleItemIndex>, Option<String>),

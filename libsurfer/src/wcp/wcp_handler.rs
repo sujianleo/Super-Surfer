@@ -1,6 +1,7 @@
 use crate::{
     SystemState, WcpClientCapabilities,
     displayed_item::{DisplayedItem, DisplayedItemRef},
+    displayed_item_tree::{ItemIndex, TargetPosition},
     message::{Message, MessageTarget},
     wave_container::{ScopeRefExt, VariableRef, VariableRefExt},
     wave_data::WaveData,
@@ -9,13 +10,216 @@ use crate::{
 
 use futures::executor::block_on;
 use itertools::Itertools;
-use std::sync::atomic::Ordering;
+use std::{
+    collections::{HashSet, VecDeque},
+    sync::atomic::Ordering,
+    time::Duration,
+};
 use surfer_translation_types::ScopeRef;
 use tracing::{trace, warn};
+use web_time::Instant;
 
-use surfer_wcp::{ItemInfo, MarkerInfo, WcpCSMessage, WcpCommand, WcpResponse, WcpSCMessage};
+use surfer_wcp::{ItemInfo, MarkerInfo, WcpCSMessage, WcpCommand, WcpEvent, WcpResponse, WcpSCMessage};
+
+const WCP_TRACE_TIMEOUT: Duration = Duration::from_secs(10);
+
+#[derive(Debug, Clone, Copy)]
+pub enum WcpTraceAction {
+    Drivers,
+    Loads,
+}
+
+struct WcpTraceRequest {
+    source: DisplayedItemRef,
+    waveform: WaveSource,
+    variable: VariableRef,
+    action: WcpTraceAction,
+}
+
+#[derive(Default)]
+pub(crate) struct WcpTraceState {
+    pending: Option<(WcpTraceRequest, Instant)>,
+    queued: VecDeque<WcpTraceRequest>,
+}
+
+impl WcpTraceRequest {
+    fn still_matches(&self, waves: &WaveData) -> bool {
+        self.waveform == waves.source
+            && matches!(
+                waves.displayed_items.get(&self.source),
+                Some(DisplayedItem::Variable(variable)) if variable.variable_ref == self.variable
+            )
+    }
+}
 
 impl SystemState {
+    pub(crate) fn supports_wcp_trace(&self, action: WcpTraceAction) -> bool {
+        self.wcp_greeted_signal.load(Ordering::Relaxed)
+            && self
+                .channels
+                .wcp_s2c_sender
+                .as_ref()
+                .is_some_and(|sender| !sender.is_closed())
+            && match action {
+                WcpTraceAction::Drivers => self.wcp_client_capabilities.add_drivers,
+                WcpTraceAction::Loads => self.wcp_client_capabilities.add_loads,
+            }
+    }
+
+    pub(crate) fn trace_wcp_variable(&mut self, source: DisplayedItemRef, action: WcpTraceAction) {
+        if !self.supports_wcp_trace(action) {
+            return;
+        }
+        let Some(waves) = &self.user.waves else {
+            return;
+        };
+        let Some(DisplayedItem::Variable(variable)) = waves.displayed_items.get(&source) else {
+            return;
+        };
+        self.wcp_trace.queued.push_back(WcpTraceRequest {
+            source,
+            waveform: waves.source.clone(),
+            variable: variable.variable_ref.clone(),
+            action,
+        });
+        self.dispatch_wcp_trace();
+    }
+
+    fn dispatch_wcp_trace(&mut self) {
+        if let Some((_, sent_at)) = &self.wcp_trace.pending {
+            if sent_at.elapsed() < WCP_TRACE_TIMEOUT {
+                return;
+            }
+            // WCP v0 does not tag the add_variables reply. Do not assign a
+            // late reply to a different, already queued trace request.
+            warn!("WCP trace request timed out");
+            self.wcp_trace = WcpTraceState::default();
+        }
+        let Some(waves) = &self.user.waves else {
+            self.wcp_trace.queued.clear();
+            return;
+        };
+        let Some(sender) = &self.channels.wcp_s2c_sender else {
+            self.wcp_trace.queued.clear();
+            return;
+        };
+        while let Some(request) = self.wcp_trace.queued.pop_front() {
+            if !request.still_matches(waves) || !self.supports_wcp_trace(request.action) {
+                continue;
+            }
+            let variable = request.variable.full_path_string_no_index();
+            let event = match request.action {
+                WcpTraceAction::Drivers => WcpEvent::add_drivers { variable },
+                WcpTraceAction::Loads => WcpEvent::add_loads { variable },
+            };
+            if block_on(sender.send(WcpSCMessage::event(event))).is_ok() {
+                self.wcp_trace.pending = Some((request, Instant::now()));
+                if let Some(ctx) = &self.context {
+                    ctx.request_repaint_after(WCP_TRACE_TIMEOUT);
+                }
+            }
+            break;
+        }
+    }
+
+    fn add_wcp_trace_results(
+        &mut self,
+        request: WcpTraceRequest,
+        variables: &[String],
+    ) -> Option<Vec<DisplayedItemRef>> {
+        let waves = self.user.waves.as_ref()?;
+        if !request.still_matches(waves) {
+            return None;
+        }
+
+        let source_index = waves.index_for_ref_or_focus(Some(request.source))?;
+        let source_level = waves.items_tree.get(source_index)?.level;
+        let group = waves.items_tree.iter().find_position(|node| {
+            matches!(
+                waves.displayed_items.get(&node.item_ref),
+                Some(DisplayedItem::Group(group)) if group.trace_source == Some(request.source)
+            )
+        });
+        let mut seen = HashSet::from([request.variable.clone()]);
+        let (target, new_group) = if let Some((group_index, group_node)) = group {
+            let descendants = waves
+                .items_tree
+                .iter()
+                .skip(group_index + 1)
+                .take_while(|node| node.level > group_node.level);
+            let mut end = group_index + 1;
+            for node in descendants {
+                end += 1;
+                if let Some(DisplayedItem::Variable(variable)) =
+                    waves.displayed_items.get(&node.item_ref)
+                {
+                    seen.insert(variable.variable_ref.clone());
+                }
+            }
+            (
+                TargetPosition {
+                    before: ItemIndex(end),
+                    level: group_node.level.checked_add(1)?,
+                },
+                None,
+            )
+        } else {
+            (
+                TargetPosition {
+                    before: ItemIndex(source_index.0 + 2),
+                    level: source_level.checked_add(1)?,
+                },
+                Some(TargetPosition {
+                    before: ItemIndex(source_index.0 + 1),
+                    level: source_level,
+                }),
+            )
+        };
+        let container = waves.inner.as_waves()?;
+        let variables: Vec<_> = variables
+            .iter()
+            .map(|name| VariableRef::from_hierarchy_string(name))
+            .filter(|variable| {
+                container.variable_meta(variable).is_ok() && seen.insert(variable.clone())
+            })
+            .collect();
+        if variables.is_empty() {
+            return None;
+        }
+
+        self.save_current_canvas(format!("Trace {}", request.variable.name));
+        let waves = self.user.waves.as_mut()?;
+        let focused = waves
+            .focused_item
+            .and_then(|index| waves.items_tree.get_visible(index))
+            .map(|node| node.item_ref);
+        let group_ref = new_group.map(|position| {
+            let group_ref =
+                waves.add_group(format!("{} trace", request.variable.name), Some(position));
+            if let Some(DisplayedItem::Group(group)) = waves.displayed_items.get_mut(&group_ref) {
+                group.trace_source = Some(request.source);
+            }
+            group_ref
+        });
+        let (cmd, ids) = waves.add_variables(
+            &self.translators,
+            variables,
+            Some(target),
+            true,
+            true,
+            None,
+        );
+        if ids.is_empty() && let Some(group_ref) = group_ref {
+            waves.remove_displayed_item(group_ref);
+        }
+        waves.focused_item = focused.and_then(|item| waves.get_displayed_item_index(&item));
+        if let Some(cmd) = cmd {
+            self.load_variables(cmd);
+        }
+        self.invalidate_draw_commands();
+        Some(ids)
+    }
+
     pub fn handle_wcp_commands(&mut self) {
         let Some(receiver) = &mut self.channels.wcp_c2s_receiver else {
             return;
@@ -37,6 +241,7 @@ impl SystemState {
         for message in messages {
             self.handle_wcp_cs_message(&message);
         }
+        self.dispatch_wcp_trace();
     }
 
     fn handle_wcp_cs_message(&mut self, message: &WcpCSMessage) {
@@ -120,6 +325,16 @@ impl SystemState {
                         self.send_response(WcpResponse::get_item_info { results: items });
                     }
                     WcpCommand::add_variables { variables } => {
+                        // The legacy client sends one add_variables command per trace event.
+                        if let Some((request, _)) = self.wcp_trace.pending.take() {
+                            let ids = self
+                                .add_wcp_trace_results(request, variables)
+                                .unwrap_or_default();
+                            self.send_response(WcpResponse::add_variables {
+                                ids: ids.into_iter().map(Into::into).collect(),
+                            });
+                            return;
+                        }
                         if self.user.waves.is_some() {
                             self.save_current_canvas(format!("Add {} variables", variables.len()));
                         }
@@ -355,6 +570,7 @@ impl SystemState {
             }
             WcpCSMessage::greeting { version, commands } => {
                 if version == "0" {
+                    self.wcp_trace = WcpTraceState::default();
                     self.wcp_client_capabilities = WcpClientCapabilities::new();
                     if commands.iter().any(|s| s == "waveforms_loaded") {
                         self.wcp_client_capabilities.waveforms_loaded = true;

@@ -39,6 +39,7 @@ impl SystemState {
             cfg: &cfg,
             to_screen: &|x, y| to_screen.transform_pos(Pos2::new(x, y)),
             theme: &self.user.config.theme,
+            signal_line_width_override: None,
         };
 
         let num_timestamps = waves.safe_num_timestamps();

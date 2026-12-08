@@ -33,11 +33,12 @@ use crate::OUTSTANDING_TRANSACTIONS;
 use crate::benchmark::NUM_PERF_SAMPLES;
 use crate::command_parser::get_parser;
 use crate::config::SurferTheme;
-use crate::displayed_item::{DisplayedFieldRef, DisplayedItem, DisplayedItemRef};
+use crate::displayed_item::{DisplayedFieldRef, DisplayedItem, DisplayedItemRef, SignalLineWidth};
 use crate::displayed_item_tree::{ItemIndex, VisibleItemIndex};
 use crate::help::{
     draw_about_window, draw_control_help_window, draw_license_window, draw_quickstart_help_window,
 };
+use crate::message::SignalStyleChange;
 use crate::time::time_string;
 use crate::transaction_container::TransactionStreamRef;
 use crate::translation::TranslationResultExt;
@@ -53,6 +54,21 @@ pub struct DrawingContext<'a> {
     pub cfg: &'a DrawConfig,
     pub to_screen: &'a dyn Fn(f32, f32) -> Pos2,
     pub theme: &'a SurferTheme,
+    pub signal_line_width_override: Option<SignalLineWidth>,
+}
+
+impl DrawingContext<'_> {
+    pub(crate) fn signal_line_width(&self) -> f32 {
+        self.signal_line_width_override
+            .map_or(self.theme.linewidth, SignalLineWidth::points)
+    }
+
+    pub(crate) fn thick_signal_line_width(&self) -> f32 {
+        self.signal_line_width_override
+            .map_or(self.theme.thick_linewidth, |width| {
+                width.points() + (self.theme.thick_linewidth - self.theme.linewidth).max(0.0)
+            })
+    }
 }
 
 #[derive(Debug)]
@@ -560,10 +576,160 @@ impl SystemState {
         });
 
         // If some dialogs are open, skip decoding keypresses
-        if !self.user.show_url_entry && self.user.show_reload_suggestion.is_none() {
+        if !self.signal_color_picker.is_empty() {
+            self.draw_signal_color_picker(ui, &mut msgs);
+        } else if !self.user.show_url_entry && self.user.show_reload_suggestion.is_none() {
             self.handle_pressed_keys(ui, &mut msgs);
         }
         msgs
+    }
+
+    fn draw_signal_color_picker(&mut self, ui: &Ui, msgs: &mut Vec<Message>) {
+        let Some(DisplayedItem::Variable(signal)) = self.user.waves.as_ref().and_then(|waves| {
+            self.signal_color_picker
+                .iter()
+                .find_map(|id| waves.displayed_items.get(id))
+        }) else {
+            self.signal_color_picker.clear();
+            return;
+        };
+        let color = signal.color.as_deref();
+        let line_width = signal
+            .line_width
+            .map_or(self.user.config.theme.linewidth, SignalLineWidth::points);
+        let (columns, swatch_width) = if ui.ctx().content_rect().width() >= 340.0 {
+            (8, 30.0)
+        } else {
+            (4, 48.0)
+        };
+        let palette_width = columns as f32 * (swatch_width + 6.0) - 6.0;
+        let mut change = None;
+        let modal = egui::Modal::new(egui::Id::new("signal style picker"))
+            .frame(Frame::popup(ui.style()).corner_radius(9).inner_margin(10))
+            .backdrop_color(Color32::from_black_alpha(48))
+            .show(ui.ctx(), |ui| {
+                ui.set_width(palette_width);
+                ui.spacing_mut().item_spacing = Vec2::splat(6.0);
+                ScrollArea::vertical()
+                    .max_height(120.0)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        for row in self.signal_color_palette().chunks(columns) {
+                            ui.horizontal(|ui| {
+                                for &(name, fill) in row {
+                                    if Self::signal_color_swatch(
+                                        ui,
+                                        name,
+                                        *fill,
+                                        swatch_width,
+                                        color == Some(name),
+                                    )
+                                    .clicked()
+                                    {
+                                        change = Some(SignalStyleChange::Color(name.clone()));
+                                    }
+                                }
+                            });
+                        }
+                    });
+                ui.separator();
+                ui.horizontal(|ui| {
+                    for width in SignalLineWidth::OPTIONS {
+                        if Self::signal_line_width_option(ui, width, width.points() == line_width)
+                            .clicked()
+                        {
+                            change = Some(SignalStyleChange::LineWidth(width));
+                        }
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui
+                            .add_sized(
+                                [26.0, 23.0],
+                                egui::Button::new(egui_remixicon::icons::REFRESH_LINE),
+                            )
+                            .on_hover_text("Reset color and line width")
+                            .clicked()
+                        {
+                            change = Some(SignalStyleChange::Reset);
+                        }
+                    });
+                });
+            });
+        if let Some(change) = change {
+            msgs.push(Message::ApplySignalStyle(change));
+        } else if modal.should_close() {
+            self.signal_color_picker.clear();
+        }
+    }
+
+    fn signal_color_swatch(
+        ui: &mut Ui,
+        name: &str,
+        color: Color32,
+        width: f32,
+        selected: bool,
+    ) -> egui::Response {
+        let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 26.0), Sense::click());
+        response.widget_info(|| {
+            egui::WidgetInfo::selected(
+                egui::WidgetType::SelectableLabel,
+                ui.is_enabled(),
+                selected,
+                name,
+            )
+        });
+        let outline = match (selected, response.hovered() || response.has_focus()) {
+            (true, _) => Stroke::new(1.5_f32, Color32::WHITE),
+            (_, true) => Stroke::new(1.0_f32, ui.visuals().text_color()),
+            _ => Stroke::NONE,
+        };
+        let painter = ui.painter();
+        painter.rect(rect, 5, color, outline, egui::StrokeKind::Inside);
+        if selected {
+            let badge = rect.center();
+            painter.circle_filled(badge, 6.5, Color32::from_black_alpha(175));
+            painter.add(Shape::line(
+                vec![
+                    badge + Vec2::new(-3.0, 0.0),
+                    badge + Vec2::new(-1.0, 2.0),
+                    badge + Vec2::new(3.0, -2.0),
+                ],
+                Stroke::new(1.5_f32, Color32::WHITE),
+            ));
+        }
+        response.on_hover_text(name)
+    }
+
+    fn signal_line_width_option(
+        ui: &mut Ui,
+        width: SignalLineWidth,
+        selected: bool,
+    ) -> egui::Response {
+        let label = format!("{} pt line width", width.points());
+        let (rect, response) = ui.allocate_exact_size(Vec2::new(40.0, 23.0), Sense::click());
+        response.widget_info(|| {
+            egui::WidgetInfo::selected(
+                egui::WidgetType::SelectableLabel,
+                ui.is_enabled(),
+                selected,
+                &label,
+            )
+        });
+        let style = ui.style().interact_selectable(&response, selected);
+        let painter = ui.painter();
+        painter.rect(
+            rect,
+            5,
+            style.weak_bg_fill,
+            style.bg_stroke,
+            egui::StrokeKind::Inside,
+        );
+        painter.hline(
+            rect.left() + 8.0..=rect.right() - 8.0,
+            rect.center().y,
+            Stroke::new(width.points(), style.text_color()),
+        );
+        response.on_hover_text(label)
     }
 
     fn draw_load_url(&self, ui: &mut Ui, msgs: &mut Vec<Message>) {
@@ -641,6 +807,15 @@ impl SystemState {
         visuals.hovered.expansion = 0.0;
         visuals.active.expansion = 0.0;
         visuals.open.expansion = 0.0;
+    }
+
+    fn waveform_row_layout(alignment: Align) -> Layout {
+        if alignment == Align::LEFT {
+            Layout::left_to_right(Align::Center)
+        } else {
+            Layout::right_to_left(Align::Center)
+        }
+        .with_main_align(alignment)
     }
 
     fn desired_item_row_height(&self, displayed_item: &DisplayedItem) -> f32 {
@@ -800,11 +975,7 @@ impl SystemState {
 
                     // Pre-allocate exactly row_height so the parent cursor always advances by a
                     // fixed amount, regardless of widget hover-expansion in egui 0.34+.
-                    let row_layout = if alignment == Align::LEFT {
-                        Layout::left_to_right(Align::TOP)
-                    } else {
-                        Layout::right_to_left(Align::TOP)
-                    };
+                    let row_layout = Self::waveform_row_layout(alignment);
                     let (row_rect, _) = ui.allocate_exact_size(
                         Vec2::new(ui.available_width(), row_height),
                         Sense::hover(),
@@ -1010,7 +1181,6 @@ impl SystemState {
         alignment: Align,
         background_color: Color32,
     ) -> Rect {
-        let wave_top_padding = self.user.config.layout.waveforms_gap;
         let precomputed_bounds = field
             .field
             .is_empty()
@@ -1041,9 +1211,9 @@ impl SystemState {
                                 .show_header(ui, |ui| {
                                     ui.allocate_ui_with_layout(
                                         Vec2::new(ui.available_width(), desired_height),
-                                        Layout::top_down(alignment).with_cross_justify(true),
+                                        Self::waveform_row_layout(alignment)
+                                            .with_main_justify(true),
                                         |ui| {
-                                            ui.add_space(wave_top_padding);
                                             self.draw_variable_label(
                                                 vidx,
                                                 displayed_item,
@@ -1112,9 +1282,8 @@ impl SystemState {
                 let row_top = ui.cursor().top();
                 let row = ui.allocate_ui_with_layout(
                     Vec2::new(ui.available_width(), desired_height),
-                    Layout::top_down(alignment).with_cross_justify(true),
+                    Self::waveform_row_layout(alignment).with_main_justify(true),
                     |ui| {
-                        ui.add_space(wave_top_padding);
                         self.draw_variable_label(
                             vidx,
                             displayed_item,
@@ -1278,8 +1447,6 @@ impl SystemState {
         match displayed_item {
             DisplayedItem::Variable(var) if field.is_some() => {
                 let field = field.unwrap();
-                let line_height = self.user.config.layout.waveforms_line_height
-                    * displayed_item.height_scaling_factor();
                 if field.field.is_empty() {
                     let name_info = self.get_variable_name_info(&var.variable_ref, meta);
 
@@ -1307,7 +1474,7 @@ impl SystemState {
                             color_pair.foreground,
                             monospace_width,
                             available_width,
-                            line_height,
+                            None,
                         );
                     } else {
                         displayed_item.add_to_layout_job(
@@ -1321,7 +1488,6 @@ impl SystemState {
                 } else {
                     RichText::new(field.field.last().unwrap().clone())
                         .color(color_pair.foreground)
-                        .line_height(Some(line_height))
                         .append_to(
                             &mut layout_job,
                             ui.style(),
@@ -1447,12 +1613,10 @@ impl SystemState {
     ) -> Rect {
         let row_top = ui.max_rect().top();
         let row_bottom = ui.max_rect().bottom();
-        let wave_top_padding = self.user.config.layout.waveforms_gap;
         let row = ui.allocate_ui_with_layout(
             Vec2::new(ui.available_width(), row_bottom - row_top),
-            Layout::top_down(self.get_name_alignment()).with_cross_justify(true),
+            Self::waveform_row_layout(self.get_name_alignment()).with_main_justify(true),
             |ui| {
-                ui.add_space(wave_top_padding);
                 self.draw_item_label(
                     vidx,
                     displayed_id,
@@ -1566,6 +1730,7 @@ impl SystemState {
             cfg: &cfg,
             to_screen: &|x, y| to_screen.transform_pos(Pos2::new(x, y)),
             theme: &self.user.config.theme,
+            signal_line_width_override: None,
         };
 
         let ucursor = waves.cursor.as_ref().and_then(num::BigInt::to_biguint);
@@ -1598,88 +1763,53 @@ impl SystemState {
                 let backgroundcolor =
                     self.get_background_color(waves, drawing_info.vidx(), item_count);
                 self.draw_background(drawing_info, &ctx, backgroundcolor);
-                match drawing_info {
-                    ItemDrawingInfo::Variable(drawing_info) => {
-                        let waveforms_gap = self.user.config.layout.waveforms_gap;
-                        let waveform_height =
-                            (drawing_info.bottom - drawing_info.top - 2.0 * waveforms_gap).max(1.0);
-                        if ucursor.as_ref().is_none() {
-                            ui.label("");
-                            continue;
-                        }
-
-                        let v = self.get_variable_value(
-                            waves,
-                            &drawing_info.displayed_field_ref,
-                            ucursor.as_ref(),
-                        );
-                        if let Some(v) = v {
-                            ui.add_space(waveforms_gap);
-                            ui.label(
-                                RichText::new(v)
-                                    .color(
-                                        self.user.config.theme.get_best_text_color(backgroundcolor),
-                                    )
-                                    .line_height(Some(waveform_height)),
-                            )
-                            .context_menu(|ui| {
-                                self.item_context_menu(
-                                    Some(&FieldRef::without_fields(
-                                        drawing_info.field_ref.root.clone(),
-                                    )),
-                                    msgs,
-                                    ui,
-                                    drawing_info.vidx,
-                                    true,
-                                    crate::message::MessageTarget::CurrentSelection,
-                                );
-                            });
-                        }
-                    }
-
-                    ItemDrawingInfo::Marker(numbered_cursor) => {
-                        let waveforms_gap = self.user.config.layout.waveforms_gap;
-                        let waveform_height =
-                            (drawing_info.bottom() - drawing_info.top() - 2.0 * waveforms_gap)
-                                .max(1.0);
-                        if let Some(cursor) = &waves.cursor {
+                let (value, field) = match drawing_info {
+                    ItemDrawingInfo::Variable(info) => (
+                        self.get_variable_value(waves, &info.displayed_field_ref, ucursor.as_ref()),
+                        Some(FieldRef::without_fields(info.field_ref.root.clone())),
+                    ),
+                    ItemDrawingInfo::Marker(marker) => (
+                        waves.cursor.as_ref().map(|cursor| {
                             let delta = time_string(
-                                &(waves.numbered_marker_time(numbered_cursor.idx) - cursor),
+                                &(waves.numbered_marker_time(marker.idx) - cursor),
                                 &waves.inner.metadata().timescale,
                                 &self.user.wanted_timeunit,
                                 &self.get_time_format(),
                             );
-
-                            ui.add_space(waveforms_gap);
-                            ui.label(
-                                RichText::new(format!("Δ: {delta}",))
-                                    .color(
-                                        self.user.config.theme.get_best_text_color(backgroundcolor),
-                                    )
-                                    .line_height(Some(waveform_height)),
-                            )
-                            .context_menu(|ui| {
-                                self.item_context_menu(
-                                    None,
-                                    msgs,
-                                    ui,
-                                    drawing_info.vidx(),
-                                    true,
-                                    crate::message::MessageTarget::CurrentSelection,
-                                );
-                            });
-                        } else {
-                            ui.label("");
-                        }
-                    }
+                            format!("Δ: {delta}")
+                        }),
+                        None,
+                    ),
                     ItemDrawingInfo::Divider(_)
                     | ItemDrawingInfo::TimeLine(_)
                     | ItemDrawingInfo::Stream(_)
                     | ItemDrawingInfo::Group(_)
-                    | ItemDrawingInfo::Placeholder(_) => {
-                        ui.label("");
-                    }
-                }
+                    | ItemDrawingInfo::Placeholder(_) => continue,
+                };
+                let Some(value) = value else {
+                    continue;
+                };
+                let row_height = drawing_info.bottom() - drawing_info.top();
+                ui.allocate_ui_with_layout(
+                    Vec2::new(ui.available_width(), row_height),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        ui.label(
+                            RichText::new(value)
+                                .color(self.user.config.theme.get_best_text_color(backgroundcolor)),
+                        )
+                        .context_menu(|ui| {
+                            self.item_context_menu(
+                                field.as_ref(),
+                                msgs,
+                                ui,
+                                drawing_info.vidx(),
+                                true,
+                                crate::message::MessageTarget::CurrentSelection,
+                            );
+                        });
+                    },
+                );
             }
             Self::add_padding_for_last_item(
                 ui,
@@ -1887,7 +2017,7 @@ pub fn draw_true_name(
     foreground: Color32,
     char_width: f32,
     allowed_space: f32,
-    line_height: f32,
+    line_height: Option<f32>,
 ) {
     let char_budget = (allowed_space / char_width) as usize;
 
@@ -1969,7 +2099,7 @@ pub fn draw_true_name(
                 TextFormat {
                     font_id: font.clone(),
                     color: foreground.gamma_multiply(0.75),
-                    line_height: Some(line_height),
+                    line_height,
                     ..Default::default()
                 },
             );
@@ -1979,7 +2109,7 @@ pub fn draw_true_name(
                 TextFormat {
                     font_id: font.clone(),
                     color: foreground.gamma_multiply(0.5),
-                    line_height: Some(line_height),
+                    line_height,
                     ..Default::default()
                 },
             );
@@ -1989,7 +2119,7 @@ pub fn draw_true_name(
                 TextFormat {
                     font_id: font.clone(),
                     color: foreground,
-                    line_height: Some(line_height),
+                    line_height,
                     ..Default::default()
                 },
             );
@@ -1999,7 +2129,7 @@ pub fn draw_true_name(
                 TextFormat {
                     font_id: font.clone(),
                     color: foreground.gamma_multiply(0.5),
-                    line_height: Some(line_height),
+                    line_height,
                     ..Default::default()
                 },
             );

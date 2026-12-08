@@ -15,6 +15,7 @@ use crate::message::MessageTarget;
 use crate::wave_container::{FieldRef, VariableRefExt};
 use crate::wave_data::ScopeType;
 use crate::wave_source::LoadOptions;
+use crate::wcp::wcp_handler::WcpTraceAction;
 use crate::{
     SystemState,
     clock_highlighting::clock_highlight_type_menu,
@@ -607,17 +608,20 @@ impl SystemState {
                         )
                     });
                 }
-                if self.wcp_client_capabilities.add_drivers && ui.button("Add drivers").clicked() {
-                    let variable = variable.variable_ref.full_path_string_no_index();
-                    self.channels.wcp_s2c_sender.as_ref().map(|ch| {
-                        block_on(ch.send(WcpSCMessage::event(WcpEvent::add_drivers { variable })))
-                    });
+                if self.supports_wcp_trace(WcpTraceAction::Drivers)
+                    && ui.button("Add drivers").clicked()
+                {
+                    msgs.push(Message::TraceWcpVariable(
+                        clicked_item_ref,
+                        WcpTraceAction::Drivers,
+                    ));
                 }
-                if self.wcp_client_capabilities.add_loads && ui.button("Add loads").clicked() {
-                    let variable = variable.variable_ref.full_path_string_no_index();
-                    self.channels.wcp_s2c_sender.as_ref().map(|ch| {
-                        block_on(ch.send(WcpSCMessage::event(WcpEvent::add_loads { variable })))
-                    });
+                if self.supports_wcp_trace(WcpTraceAction::Loads) && ui.button("Add loads").clicked()
+                {
+                    msgs.push(Message::TraceWcpVariable(
+                        clicked_item_ref,
+                        WcpTraceAction::Loads,
+                    ));
                 }
             }
         }
