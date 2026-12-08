@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/super-surfer/logo.png" width="152" alt="Super-Surfer 标志">
+  <img src="assets/logo.png" width="152" alt="Super-Surfer 标志">
 </p>
 
 <h1 align="center">Super-Surfer</h1>
@@ -10,7 +10,7 @@
 
 <p align="center"><a href="README.md">English</a></p>
 
-![在 macOS 上追踪信号，Driver 和两个 Load 出现在原信号下方。](docs/super-surfer/trace.png)
+![在 macOS 上追踪信号，Driver 和两个 Load 出现在原信号下方。](assets/trace.png)
 
 ## 下载
 
@@ -31,14 +31,14 @@
 
 ```sh
 git submodule update --init --recursive
-cargo build --locked --release -p surfer
-./target/release/surfer examples/super-surfer/pulse_timer.fst
+(cd source && cargo build --locked --release -p surfer)
+./source/target/release/surfer examples/super-surfer/pulse_timer.fst
 ```
 
 要试 **信号追踪和源码跳转**，通过 slang-server 打开同一个例子。可以直接在 VS Code 集成终端运行。
 
 ```sh
-python3 examples/super-surfer/open-trace.py ./target/release/surfer
+python3 examples/super-surfer/open-trace.py ./source/target/release/surfer
 ```
 
 使用下载的应用时，将命令里的可执行文件路径换成 `/path/to/Super-Surfer.app/Contents/MacOS/surfer`。
@@ -47,7 +47,7 @@ python3 examples/super-surfer/open-trace.py ./target/release/surfer
 2. 选中 `expires` 波形行，按 **⌘⇧D** 加入 Driver `remaining`，再按 **⌘⇧L** 加入 Loads `done` 和 `timeout_seen`。结果放在原信号正下方的可折叠分组 `expires trace` 里。
 3. 右键分组里的 `remaining`，选 **Go to declaration**。VS Code 会打开 `pulse_timer.sv` 并定位到该信号的声明。原信号 `expires` 也能用同一入口跳转。
 
-![从波形中的 Trace 结果跳到 VS Code 里的 RTL 声明。](docs/super-surfer/source-jump.png)
+![从波形中的 Trace 结果跳到 VS Code 里的 RTL 声明。](assets/source-jump.png)
 
 试用时保持终端命令运行。换成自己的工程时，RTL filelist 要与波形的层级一致。每次 Trace 追踪一层，只会加入波形文件里已有的信号。 [安装 slang-server](https://hudson-trading.github.io/slang-server/start/installing/) · [WCP 配置](https://hudson-trading.github.io/slang-server/start/config/#wcpcommand)
 
@@ -64,11 +64,11 @@ python3 examples/super-surfer/open-trace.py ./target/release/surfer
 <details>
 <summary>查看筛选、配色和清空撤销的实拍</summary>
 
-![用信号类型和通配符筛选。](docs/super-surfer/filter.png)
+![用信号类型和通配符筛选。](assets/filter.png)
 
-![紧凑色块面板和线宽选项。](docs/super-surfer/palette.png)
+![紧凑色块面板和线宽选项。](assets/palette.png)
 
-![清空波形列表和撤销后的对比。](docs/super-surfer/clear-undo.png)
+![清空波形列表和撤销后的对比。](assets/clear-undo.png)
 
 </details>
 
