@@ -30,7 +30,6 @@
 在仓库根目录构建并打开示例波形。
 
 ```sh
-git submodule update --init --recursive
 (cd source && cargo build --locked --release -p surfer)
 ./source/target/release/surfer examples/super-surfer/pulse_timer.fst
 ```

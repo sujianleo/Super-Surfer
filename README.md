@@ -30,7 +30,6 @@ The [latest release](https://github.com/sujianleo/Super-Surfer/releases/latest) 
 Build from the repository root and open the bundled waveform.
 
 ```sh
-git submodule update --init --recursive
 (cd source && cargo build --locked --release -p surfer)
 ./source/target/release/surfer examples/super-surfer/pulse_timer.fst
 ```
